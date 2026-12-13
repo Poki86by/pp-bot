@@ -5,8 +5,7 @@
   "compatibility_date": "2026-12-13",
   "workers_dev": true,
   "vars": {
-    "WEBAPP_URL": "https://REPLACE_WITH_WEB_APP_HOST/tg.html",
-    "STATS_ADMIN_ID": "REPLACE_WITH_TELEGRAM_USER_ID"
+    "WEBAPP_URL": "https://REPLACE_WITH_WEB_APP_HOST/tg.html"
   },
   "d1_databases": [
     {

@@ -42,9 +42,10 @@ npx wrangler d1 create pp-bot-audience-stats
 npx wrangler d1 migrations apply pp-bot-audience-stats --remote
 ```
 
-Задайте `STATS_ADMIN_ID` в `wrangler.jsonc` как Telegram ID администратора (только цифры; это обычная переменная, не секрет; пока он не задан, команда не отвечает). Добавьте отдельный случайный секрет для HMAC-псевдонимов:
+Задайте `STATS_ADMIN_ID` как Cloudflare secret (только числовой Telegram ID; не добавляйте его в `wrangler.jsonc` или репозиторий). Пока secret не задан, команда не отвечает. Добавьте отдельный случайный secret для HMAC-псевдонимов:
 
 ```sh
+npx wrangler secret put STATS_ADMIN_ID
 npx wrangler secret put STATS_HASH_SECRET
 ```
 
@@ -54,7 +55,7 @@ npx wrangler secret put STATS_HASH_SECRET
 
 ## 2. Задайте secrets и подключите webhook
 
-Создайте три случайных секрета и сохраните `SETUP_SECRET` локально в менеджере паролей. Введите значения интерактивно — Wrangler запросит их, не добавляйте секреты в команды или репозиторий:
+Создайте три основных секрета и сохраните `SETUP_SECRET` локально в менеджере паролей. Введите значения интерактивно — Wrangler запросит их, не добавляйте секреты в команды или репозиторий:
 
 ```sh
 npx wrangler secret put TOKEN
@@ -62,7 +63,7 @@ npx wrangler secret put WEBHOOK_SECRET
 npx wrangler secret put SETUP_SECRET
 ```
 
-`TOKEN` — токен BotFather, `WEBHOOK_SECRET` — отдельная случайная строка для проверки заголовка Telegram webhook, `SETUP_SECRET` — отдельная случайная строка для защищённого endpoint настройки. `.dev.vars.example` показывает имена локальных переменных; копия `.dev.vars` исключена из Git.
+`TOKEN` — токен BotFather, `WEBHOOK_SECRET` — отдельная случайная строка для проверки заголовка Telegram webhook, `SETUP_SECRET` — отдельная случайная строка для защищённого endpoint настройки. Секреты `STATS_ADMIN_ID` и `STATS_HASH_SECRET` описаны выше. `.dev.vars.example` показывает имена локальных переменных; копия `.dev.vars` исключена из Git.
 
 Установите webhook защищённым endpoint. Подставьте URL Worker; секрет вводится скрыто и не попадает в историю команд:
 
