@@ -1,0 +1,3 @@
+TOKEN=replace-with-test-bot-token
+WEBHOOK_SECRET=replace-with-random-hex-secret
+SETUP_SECRET=replace-with-another-random-hex-secret
