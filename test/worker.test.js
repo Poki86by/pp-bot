@@ -99,6 +99,24 @@ test('start command advertises free access and support button', async () => {
   assert.equal(keyboard[1][0].callback_data, 'donate');
 });
 
+test('/start donate deep link opens donation options without the welcome message', async () => {
+  mockTelegramApi();
+  const response = await handleRequest(webhookRequest({
+    update_id: 12,
+    message: { chat: { id: 456 }, from: { id: 456, first_name: 'Тест' }, text: '/start donate' }
+  }), createEnv());
+
+  assert.equal(response.status, 200);
+  assert.equal(telegramCalls.length, 1);
+  assert.equal(telegramCalls[0].method, 'sendMessage');
+  assert.equal(telegramCalls[0].body.chat_id, 456);
+  assert.match(telegramCalls[0].body.text, /выберите сумму в Telegram Stars/);
+  assert.doesNotMatch(telegramCalls[0].body.text, /семейный планировщик меню/);
+  assert.deepEqual(telegramCalls[0].body.reply_markup.inline_keyboard[0].map((button) => button.callback_data), [
+    'donate:25', 'donate:50', 'donate:100'
+  ]);
+});
+
 test('/donate offers fixed Stars amounts and creates an XTR invoice', async () => {
   mockTelegramApi();
   const env = createEnv();

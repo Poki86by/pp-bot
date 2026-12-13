@@ -133,7 +133,8 @@ async function handleMessage(update, env, config) {
   if (!message) return;
 
   const text = typeof message.text === 'string' ? message.text : '';
-  const command = text.trim().split(/\s+/, 1)[0].split('@', 1)[0].toLowerCase();
+  const [commandText, startPayload] = text.trim().split(/\s+/, 2);
+  const command = (commandText || '').split('@', 1)[0].toLowerCase();
 
   if (message.successful_payment) {
     await handleSuccessfulPayment(message, env);
@@ -141,6 +142,11 @@ async function handleMessage(update, env, config) {
   }
 
   if (command === '/start') {
+    if (startPayload === 'donate') {
+      await sendDonationOptions(env, message.chat.id);
+      return;
+    }
+
     const name = message.from?.first_name || 'друг';
     await sendMessage(env, message.chat.id,
 `🍽 *Привет, ${name}!*
