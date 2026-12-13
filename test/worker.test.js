@@ -4,26 +4,14 @@ import { handleRequest } from '../src/index.js';
 
 const originalFetch = globalThis.fetch;
 const telegramCalls = [];
+const WEBHOOK_SECRET = 'webhook-secret_123456789012345678901234';
 
 function createEnv(overrides = {}) {
-  const records = new Map();
   return {
     TOKEN: 'test-token',
-    WEBHOOK_SECRET: 'webhook-secret_123456789012345678901234',
+    WEBHOOK_SECRET,
     SETUP_SECRET: 'setup-secret_1234567890123456789012345',
     WEBAPP_URL: 'https://menu.example/tg.html',
-    ADMIN_ID: '123456789',
-    PAID_USERS: {
-      async get(key, options) {
-        const value = records.get(key);
-        if (value === undefined) return null;
-        return options?.type === 'json' ? JSON.parse(value) : value;
-      },
-      async put(key, value) {
-        records.set(key, value);
-      }
-    },
-    records,
     ...overrides
   };
 }
@@ -43,7 +31,7 @@ function mockTelegramApi() {
   };
 }
 
-function webhookRequest(update, secret = 'webhook-secret_123456789012345678901234') {
+function webhookRequest(update, secret = WEBHOOK_SECRET) {
   return new Request('https://worker.example/telegram', {
     method: 'POST',
     headers: { 'X-Telegram-Bot-Api-Secret-Token': secret },
@@ -68,7 +56,7 @@ test('webhook rejects requests without Telegram secret token', async () => {
   assert.equal(telegramCalls.length, 0);
 });
 
-test('authorized setup registers webhook and exposes verification endpoint', async () => {
+test('authorized setup registers payment and message updates without KV', async () => {
   mockTelegramApi();
   const env = createEnv();
   const setupRequest = (method) => new Request('https://worker.example/admin/webhook', {
@@ -82,8 +70,8 @@ test('authorized setup registers webhook and exposes verification endpoint', asy
     method: 'setWebhook',
     body: {
       url: 'https://worker.example/telegram',
-      secret_token: env.WEBHOOK_SECRET,
-      allowed_updates: ['message', 'callback_query']
+      secret_token: WEBHOOK_SECRET,
+      allowed_updates: ['message', 'callback_query', 'pre_checkout_query']
     }
   });
 
@@ -93,10 +81,9 @@ test('authorized setup registers webhook and exposes verification endpoint', asy
     url: 'https://worker.example/telegram',
     pending_update_count: 0
   });
-  assert.equal(telegramCalls[1].method, 'getWebhookInfo');
 });
 
-test('start command preserves menu and configured Web App URL', async () => {
+test('start command advertises free access and support button', async () => {
   mockTelegramApi();
   const response = await handleRequest(webhookRequest({
     update_id: 2,
@@ -106,95 +93,195 @@ test('start command preserves menu and configured Web App URL', async () => {
   assert.equal(response.status, 200);
   assert.equal(telegramCalls[0].method, 'sendMessage');
   assert.equal(telegramCalls[0].body.chat_id, 456);
-  assert.match(telegramCalls[0].body.text, /семейный планировщик меню/);
-  assert.equal(telegramCalls[0].body.reply_markup.inline_keyboard[0][0].web_app.url, 'https://menu.example/tg.html');
+  assert.match(telegramCalls[0].body.text, /Все функции доступны бесплатно/);
+  const keyboard = telegramCalls[0].body.reply_markup.inline_keyboard;
+  assert.equal(keyboard[0][0].web_app.url, 'https://menu.example/tg.html');
+  assert.equal(keyboard[1][0].callback_data, 'donate');
 });
 
-test('unpaid user receives the existing payment message and callback', async () => {
+test('/start donate deep link opens donation options without the welcome message', async () => {
   mockTelegramApi();
   const response = await handleRequest(webhookRequest({
+    update_id: 12,
+    message: { chat: { id: 456 }, from: { id: 456, first_name: 'Тест' }, text: '/start donate' }
+  }), createEnv());
+
+  assert.equal(response.status, 200);
+  assert.equal(telegramCalls.length, 1);
+  assert.equal(telegramCalls[0].method, 'sendMessage');
+  assert.equal(telegramCalls[0].body.chat_id, 456);
+  assert.match(telegramCalls[0].body.text, /выберите сумму в Telegram Stars/);
+  assert.doesNotMatch(telegramCalls[0].body.text, /семейный планировщик меню/);
+  assert.deepEqual(telegramCalls[0].body.reply_markup.inline_keyboard[0].map((button) => button.callback_data), [
+    'donate:25', 'donate:50', 'donate:100'
+  ]);
+});
+
+test('/donate offers fixed Stars amounts and creates an XTR invoice', async () => {
+  mockTelegramApi();
+  const env = createEnv();
+  const response = await handleRequest(webhookRequest({
     update_id: 3,
+    message: { chat: { id: 456 }, from: { id: 456 }, text: '/donate' }
+  }), env);
+
+  assert.equal(response.status, 200);
+  const options = telegramCalls[0].body;
+  assert.match(options.text, /добровольное/i);
+  assert.deepEqual(options.reply_markup.inline_keyboard[0].map((button) => button.callback_data), [
+    'donate:25', 'donate:50', 'donate:100'
+  ]);
+
+  telegramCalls.length = 0;
+  const invoiceResponse = await handleRequest(webhookRequest({
+    update_id: 4,
     callback_query: {
       id: 'callback-1',
-      from: { id: 456, first_name: 'Тест' },
+      from: { id: 456 },
+      message: { chat: { id: 456 } },
+      data: 'donate:50'
+    }
+  }), env);
+
+  assert.equal(invoiceResponse.status, 200);
+  assert.equal(telegramCalls[0].method, 'answerCallbackQuery');
+  assert.deepEqual(telegramCalls[1], {
+    method: 'sendInvoice',
+    body: {
+      chat_id: 456,
+      title: 'Поддержка проекта',
+      description: 'Добровольное пожертвование. Все функции доступны бесплатно.',
+      payload: 'donate:v1:456:50',
+      provider_token: '',
+      currency: 'XTR',
+      prices: [{ label: 'Пожертвование', amount: 50 }]
+    }
+  });
+});
+
+test('Web App donation payload opens donation options; extra properties are ignored', async () => {
+  mockTelegramApi();
+  const env = createEnv();
+
+  const response = await handleRequest(webhookRequest({
+    update_id: 5,
+    message: {
+      chat: { id: 456 },
+      from: { id: 456 },
+      web_app_data: { data: '{"action":"donate"}' }
+    }
+  }), env);
+  assert.equal(response.status, 200);
+  assert.equal(telegramCalls.length, 1);
+  assert.match(telegramCalls[0].body.text, /выберите сумму/);
+
+  telegramCalls.length = 0;
+  const extraDataResponse = await handleRequest(webhookRequest({
+    update_id: 6,
+    message: {
+      chat: { id: 456 },
+      from: { id: 456 },
+      web_app_data: { data: '{"action":"donate","amount":50}' }
+    }
+  }), env);
+  assert.equal(extraDataResponse.status, 200);
+  assert.equal(telegramCalls.length, 0);
+});
+
+test('pre-checkout accepts matching invoice and rejects tampered payment details', async () => {
+  mockTelegramApi();
+  const env = createEnv();
+  const validResponse = await handleRequest(webhookRequest({
+    update_id: 7,
+    pre_checkout_query: {
+      id: 'checkout-1',
+      from: { id: 456 },
+      currency: 'XTR',
+      total_amount: 50,
+      invoice_payload: 'donate:v1:456:50'
+    }
+  }), env);
+  assert.equal(validResponse.status, 200);
+  assert.deepEqual(telegramCalls[0], {
+    method: 'answerPreCheckoutQuery',
+    body: { pre_checkout_query_id: 'checkout-1', ok: true }
+  });
+
+  telegramCalls.length = 0;
+  const invalidResponse = await handleRequest(webhookRequest({
+    update_id: 8,
+    pre_checkout_query: {
+      id: 'checkout-2',
+      from: { id: 456 },
+      currency: 'XTR',
+      total_amount: 100,
+      invoice_payload: 'donate:v1:789:50'
+    }
+  }), env);
+  assert.equal(invalidResponse.status, 200);
+  assert.equal(telegramCalls[0].method, 'answerPreCheckoutQuery');
+  assert.equal(telegramCalls[0].body.ok, false);
+  assert.match(telegramCalls[0].body.error_message, /не совпадают/);
+});
+
+test('successful Stars payment is acknowledged only when receipt matches the user and invoice', async () => {
+  mockTelegramApi();
+  const env = createEnv();
+  const response = await handleRequest(webhookRequest({
+    update_id: 9,
+    message: {
+      chat: { id: 456 },
+      from: { id: 456 },
+      successful_payment: {
+        currency: 'XTR',
+        total_amount: 50,
+        invoice_payload: 'donate:v1:456:50',
+        telegram_payment_charge_id: 'charge-1'
+      }
+    }
+  }), env);
+
+  assert.equal(response.status, 200);
+  assert.equal(telegramCalls[0].method, 'sendMessage');
+  assert.equal(telegramCalls[0].body.chat_id, 456);
+  assert.match(telegramCalls[0].body.text, /Спасибо за поддержку проекта/);
+  assert.match(telegramCalls[0].body.text, /все функции доступны всем/);
+
+  telegramCalls.length = 0;
+  const invalidResponse = await handleRequest(webhookRequest({
+    update_id: 11,
+    message: {
+      chat: { id: 456 },
+      from: { id: 456 },
+      successful_payment: {
+        currency: 'XTR',
+        total_amount: 50,
+        invoice_payload: 'donate:v1:789:50'
+      }
+    }
+  }), env);
+  assert.equal(invalidResponse.status, 200);
+  assert.equal(telegramCalls.length, 1);
+  assert.match(telegramCalls[0].body.text, /автоматическая проверка не прошла/);
+  assert.doesNotMatch(telegramCalls[0].body.text, /Спасибо за поддержку/);
+});
+
+test('legacy payment buttons never request payment or activate paid access', async () => {
+  mockTelegramApi();
+  const response = await handleRequest(webhookRequest({
+    update_id: 10,
+    callback_query: {
+      id: 'callback-old',
+      from: { id: 456 },
       message: { chat: { id: 456 } },
       data: 'buy'
     }
   }), createEnv());
 
   assert.equal(response.status, 200);
-  assert.equal(telegramCalls[0].body.text,
-`💳 *Оплата полной версии — 199 ₽*
-
-Переведите на карту и нажмите «✓ Я оплатил» — активирую вручную в течение часа.
-
-*Карта (Беларусь):* \`0000 0000 0000 0000\`
-*Владелец:* ИВАН ИВАНОВ`);
-  assert.match(telegramCalls[0].body.text, /Карта \(Беларусь\):/);
-  assert.equal(telegramCalls[0].body.reply_markup.inline_keyboard[0][0].callback_data, 'paid_check');
-});
-
-test('info, back, and paid-check callbacks keep their messages and routes', async () => {
-  mockTelegramApi();
-  const env = createEnv();
-  const updates = [
-    { data: 'info', from: { id: 456, username: 'test-user' } },
-    { data: 'back_start', from: { id: 456 } },
-    { data: 'paid_check', from: { id: 456, username: 'test-user' } }
-  ];
-
-  for (const [index, query] of updates.entries()) {
-    const response = await handleRequest(webhookRequest({
-      update_id: index + 10,
-      callback_query: {
-        id: `callback-${index + 10}`,
-        ...query,
-        message: { chat: { id: 456 } }
-      }
-    }), env);
-    assert.equal(response.status, 200);
-  }
-
-  assert.match(telegramCalls[0].body.text, /Полная версия включает/);
-  assert.equal(telegramCalls[0].body.reply_markup.inline_keyboard[0][0].callback_data, 'pay');
-  assert.equal(telegramCalls[1].body.text, 'Главное меню:');
-  assert.equal(telegramCalls[1].body.reply_markup.inline_keyboard[0][0].web_app.url, env.WEBAPP_URL);
-  assert.equal(telegramCalls[2].body.text, '⏳ Заявка отправлена. Ожидайте подтверждения (до 1 часа).');
-  assert.equal(telegramCalls[3].body.chat_id, env.ADMIN_ID);
-  assert.match(telegramCalls[3].body.text, /test-user \(ID: 456\)/);
-});
-
-test('paid user lookup and admin activation use per-user KV records', async () => {
-  mockTelegramApi();
-  const env = createEnv();
-  env.records.set('paid:456', JSON.stringify({ paid: true, at: 123 }));
-
-  const buyResponse = await handleRequest(webhookRequest({
-    update_id: 4,
-    callback_query: {
-      id: 'callback-2',
-      from: { id: 456 },
-      message: { chat: { id: 456 } },
-      data: 'buy'
-    }
-  }), env);
-  assert.equal(buyResponse.status, 200);
+  assert.equal(telegramCalls.length, 1);
   assert.equal(telegramCalls[0].method, 'answerCallbackQuery');
-  assert.equal(telegramCalls[0].body.text, 'У вас уже полная версия ✓');
-
-  telegramCalls.length = 0;
-  const paidResponse = await handleRequest(webhookRequest({
-    update_id: 5,
-    message: { chat: { id: 123789 }, from: { id: 123456789 }, text: '/paid 789' }
-  }), env);
-  assert.equal(paidResponse.status, 200);
-  const saved = JSON.parse(env.records.get('paid:789'));
-  assert.equal(saved.paid, true);
-  assert.equal(typeof saved.at, 'number');
-  assert.deepEqual(telegramCalls.map((call) => call.body.text), [
-    '✅ Оплата подтверждена! Полная версия активирована.',
-    'Активирован: 789'
-  ]);
+  assert.match(telegramCalls[0].body.text, /доступны бесплатно/);
 });
 
 test('setup endpoint requires authorization and supports webhook removal', async () => {
