@@ -1,15 +1,18 @@
 {
   "name": "pp-zagotovki-bot",
   "version": "1.0.0",
-  "description": "Семейный планировщик ПП-меню — Telegram бот",
-  "main": "bot-hosting.js",
+  "description": "Семейный планировщик ПП-меню — Telegram bot for Cloudflare Workers",
+  "main": "src/index.js",
   "scripts": {
-    "start": "node bot-hosting.js"
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test"
   },
+  "type": "module",
   "engines": {
-    "node": "18.x"
+    "node": "24.x"
   },
-  "dependencies": {
-    "node-telegram-bot-api": "0.66.0"
+  "devDependencies": {
+    "wrangler": "4.173.1"
   }
 }
