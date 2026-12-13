@@ -12,7 +12,55 @@ function createEnv(overrides = {}) {
     WEBHOOK_SECRET,
     SETUP_SECRET: 'setup-secret_1234567890123456789012345',
     WEBAPP_URL: 'https://menu.example/tg.html',
+    STATS_ADMIN_ID: '456',
     ...overrides
+  };
+}
+
+function createAudienceStatsBinding() {
+  const users = new Map();
+  const activeUsers = new Set();
+  return {
+    users,
+    activeUsers,
+    prepare(query) {
+      let parameters = [];
+      const statement = {
+        bind(...values) {
+          parameters = values;
+          return statement;
+        },
+        async run() {
+          if (query.startsWith('INSERT INTO audience_users')) {
+            const [userHash, day] = parameters;
+            if (!users.has(userHash)) users.set(userHash, day);
+          } else if (query.startsWith('INSERT INTO audience_daily_active')) {
+            activeUsers.add(`${parameters[0]}:${parameters[1]}`);
+          } else if (query.startsWith('DELETE FROM audience_daily_active')) {
+            for (const key of activeUsers) {
+              if (key.slice(0, 10) < parameters[0]) activeUsers.delete(key);
+            }
+          }
+          return { success: true };
+        },
+        async first() {
+          return { total: users.size };
+        },
+        async all() {
+          const counts = new Map();
+          const source = query.includes('FROM audience_users')
+            ? [...users.values()]
+            : [...activeUsers].map((key) => key.slice(0, 10));
+          for (const day of source) {
+            if (day >= parameters[0]) counts.set(day, (counts.get(day) || 0) + 1);
+          }
+          return {
+            results: [...counts].map(([day, count]) => ({ day, count }))
+          };
+        }
+      };
+      return statement;
+    }
   };
 }
 
@@ -97,6 +145,77 @@ test('start command advertises free access and support button', async () => {
   const keyboard = telegramCalls[0].body.reply_markup.inline_keyboard;
   assert.equal(keyboard[0][0].web_app.url, 'https://menu.example/tg.html');
   assert.equal(keyboard[1][0].callback_data, 'donate');
+});
+
+test('/stats is private to the configured admin and reports deduplicated aggregates', async () => {
+  mockTelegramApi();
+  const audienceStats = createAudienceStatsBinding();
+  const env = createEnv({
+    AUDIENCE_STATS: audienceStats,
+    STATS_HASH_SECRET: 'test-hmac-secret-with-at-least-32-characters'
+  });
+
+  for (const [updateId, userId, text] of [
+    [20, 456, '/start'],
+    [21, 456, '/start'],
+    [22, 789, '/start']
+  ]) {
+    const response = await handleRequest(webhookRequest({
+      update_id: updateId,
+      message: { chat: { id: userId, type: 'private' }, from: { id: userId }, text }
+    }), env);
+    assert.equal(response.status, 200);
+  }
+
+  assert.equal(audienceStats.users.size, 2);
+  assert.equal(audienceStats.activeUsers.size, 2);
+  assert.ok([...audienceStats.users.keys()].every((hash) => /^[a-f0-9]{64}$/.test(hash)));
+  assert.ok(!audienceStats.users.has('456'));
+
+  telegramCalls.length = 0;
+  const statsResponse = await handleRequest(webhookRequest({
+    update_id: 23,
+    message: { chat: { id: 456, type: 'private' }, from: { id: 456 }, text: '/stats' }
+  }), env);
+
+  assert.equal(statsResponse.status, 200);
+  assert.equal(telegramCalls.length, 1);
+  assert.equal(telegramCalls[0].method, 'sendMessage');
+  assert.match(telegramCalls[0].body.text, /Уникальные пользователи, запустившие бота: 2/);
+  assert.match(telegramCalls[0].body.text, /Активные пользователи за 7 дней/);
+});
+
+test('/stats does not disclose metrics to other users or in group chats', async () => {
+  mockTelegramApi();
+  const env = createEnv({
+    AUDIENCE_STATS: createAudienceStatsBinding(),
+    STATS_HASH_SECRET: 'test-hmac-secret-with-at-least-32-characters'
+  });
+
+  for (const [updateId, chat, userId] of [
+    [24, { id: 789, type: 'private' }, 789],
+    [25, { id: -1001, type: 'supergroup' }, 456]
+  ]) {
+    const response = await handleRequest(webhookRequest({
+      update_id: updateId,
+      message: { chat, from: { id: userId }, text: '/stats' }
+    }), env);
+    assert.equal(response.status, 200);
+  }
+
+  assert.equal(telegramCalls.length, 0);
+});
+
+test('/stats explains missing storage to the configured admin', async () => {
+  mockTelegramApi();
+  const response = await handleRequest(webhookRequest({
+    update_id: 26,
+    message: { chat: { id: 456, type: 'private' }, from: { id: 456 }, text: '/stats' }
+  }), createEnv());
+
+  assert.equal(response.status, 200);
+  assert.equal(telegramCalls.length, 1);
+  assert.match(telegramCalls[0].body.text, /хранилище не подключено/);
 });
 
 test('/start donate deep link opens donation options without the welcome message', async () => {

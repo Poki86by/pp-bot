@@ -5,6 +5,14 @@
   "compatibility_date": "2026-12-13",
   "workers_dev": true,
   "vars": {
-    "WEBAPP_URL": "https://REPLACE_WITH_WEB_APP_HOST/tg.html"
-  }
+    "WEBAPP_URL": "https://REPLACE_WITH_WEB_APP_HOST/tg.html",
+    "STATS_ADMIN_ID": "REPLACE_WITH_TELEGRAM_USER_ID"
+  },
+  "d1_databases": [
+    {
+      "binding": "AUDIENCE_STATS",
+      "database_name": "pp-bot-audience-stats",
+      "database_id": "9fd25c09-f053-4fac-8a8b-e49913ee0ff9"
+    }
+  ]
 }

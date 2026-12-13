@@ -3,6 +3,7 @@ const WEBHOOK_PATH = '/telegram';
 const SETUP_PATH = '/admin/webhook';
 const DONATION_AMOUNTS = [25, 50, 100];
 const DONATION_PAYLOAD_PREFIX = 'donate:v1';
+const STATS_DAYS = 7;
 
 function requiredEnv(env, name) {
   const value = env[name]?.trim();
@@ -53,8 +54,96 @@ async function sendMessage(env, chatId, text, options = {}) {
   });
 }
 
+function getStatsAdminId(env) {
+  const value = env.STATS_ADMIN_ID?.trim();
+  if (!value || !/^\d+$/.test(value)) return null;
+  const id = Number(value);
+  return isValidTelegramId(id) ? id : null;
+}
+
 function isValidTelegramId(id) {
   return Number.isSafeInteger(id) && id > 0;
+}
+
+async function hashTelegramUserId(userId, secret) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(String(userId)));
+  return Array.from(new Uint8Array(signature), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function recordAudienceActivity(env, userId, started = false) {
+  const database = env.AUDIENCE_STATS;
+  if (!database || !isValidTelegramId(userId)) return;
+
+  const hashSecret = requiredEnv(env, 'STATS_HASH_SECRET');
+  if (hashSecret.length < 32) {
+    throw new Error('STATS_HASH_SECRET must contain at least 32 characters');
+  }
+  const userHash = await hashTelegramUserId(userId, hashSecret);
+  const today = new Date().toISOString().slice(0, 10);
+  if (started) {
+    await database.prepare(
+      'INSERT INTO audience_users (user_hash, first_started_on) VALUES (?, ?) ON CONFLICT(user_hash) DO NOTHING'
+    ).bind(userHash, today).run();
+  }
+  await database.prepare(
+    'INSERT INTO audience_daily_active (active_on, user_hash) VALUES (?, ?) ON CONFLICT(active_on, user_hash) DO NOTHING'
+  ).bind(today, userHash).run();
+}
+
+function getStatsStartDay() {
+  return new Date(Date.now() - (STATS_DAYS - 1) * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+async function getAudienceStats(env) {
+  const database = env.AUDIENCE_STATS;
+  const startDay = getStatsStartDay();
+  await database.prepare('DELETE FROM audience_daily_active WHERE active_on < ?').bind(startDay).run();
+
+  const [total, starts, active] = await Promise.all([
+    database.prepare('SELECT COUNT(*) AS total FROM audience_users').first(),
+    database.prepare(
+      'SELECT first_started_on AS day, COUNT(*) AS count FROM audience_users WHERE first_started_on >= ? GROUP BY first_started_on ORDER BY first_started_on'
+    ).bind(startDay).all(),
+    database.prepare(
+      'SELECT active_on AS day, COUNT(*) AS count FROM audience_daily_active WHERE active_on >= ? GROUP BY active_on ORDER BY active_on'
+    ).bind(startDay).all()
+  ]);
+  return { total: total?.total ?? 0, starts: starts.results || [], active: active.results || [] };
+}
+
+function formatDailyStats(rows) {
+  const counts = new Map(rows.map(({ day, count }) => [day, count]));
+  return Array.from({ length: STATS_DAYS }, (_, index) => {
+    const day = new Date(Date.now() - (STATS_DAYS - index - 1) * 24 * 60 * 60 * 1000)
+      .toISOString()
+      .slice(0, 10);
+    return `${day}: ${counts.get(day) || 0}`;
+  }).join('\n');
+}
+
+async function sendAudienceStats(env, chatId) {
+  if (!env.AUDIENCE_STATS) {
+    await sendMessage(env, chatId, 'Статистика не настроена: хранилище не подключено.');
+    return;
+  }
+
+  const stats = await getAudienceStats(env);
+  await sendMessage(env, chatId,
+`📊 Статистика бота
+Уникальные пользователи, запустившие бота: ${stats.total}
+
+Новые пользователи за 7 дней:
+${formatDailyStats(stats.starts)}
+
+Активные пользователи за 7 дней:
+${formatDailyStats(stats.active)}`);
 }
 
 function donationPayload(userId, amount) {
@@ -177,6 +266,17 @@ async function handleMessage(update, env, config) {
     return;
   }
 
+  if (command === '/stats') {
+    const adminId = getStatsAdminId(env);
+    if (message.chat.type === 'private'
+      && adminId !== null
+      && message.from?.id === adminId
+      && message.chat.id === adminId) {
+      await sendAudienceStats(env, message.chat.id);
+    }
+    return;
+  }
+
   const webAppData = message.web_app_data?.data;
   if (typeof webAppData === 'string') {
     let payload;
@@ -227,6 +327,26 @@ async function handleCallback(update, env) {
 
 export async function processUpdate(update, env) {
   const config = getBotConfig(env);
+  const message = update.message;
+  if (message?.chat?.type === 'private' && isValidTelegramId(message.from?.id)) {
+    const text = typeof message.text === 'string' ? message.text.trim() : '';
+    const command = (text.split(/\s+/, 1)[0] || '').split('@', 1)[0].toLowerCase();
+    try {
+      await recordAudienceActivity(env, message.from.id, command === '/start');
+    } catch (error) {
+      console.error('Audience statistics recording failed', error);
+    }
+  }
+
+  const callback = update.callback_query;
+  if (callback?.message?.chat?.type === 'private' && isValidTelegramId(callback.from?.id)) {
+    try {
+      await recordAudienceActivity(env, callback.from.id);
+    } catch (error) {
+      console.error('Audience statistics recording failed', error);
+    }
+  }
+
   await handleMessage(update, env, config);
   await handleCallback(update, env);
   await handlePreCheckoutQuery(update, env);
