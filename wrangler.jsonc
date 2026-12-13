@@ -5,7 +5,7 @@
   "compatibility_date": "2026-12-13",
   "workers_dev": true,
   "vars": {
-    "WEBAPP_URL": "https://REPLACE_WITH_WEB_APP_HOST/tg.html"
+    "WEBAPP_URL": "https://poki86by.github.io/pp-menu/tg.html"
   },
   "d1_databases": [
     {
