@@ -1,6 +1,8 @@
 const TELEGRAM_API = 'https://api.telegram.org';
 const WEBHOOK_PATH = '/telegram';
 const SETUP_PATH = '/admin/webhook';
+const DONATION_AMOUNTS = [25, 50, 100];
+const DONATION_PAYLOAD_PREFIX = 'donate:v1';
 
 function requiredEnv(env, name) {
   const value = env[name]?.trim();
@@ -12,7 +14,6 @@ function getBotConfig(env) {
   const token = requiredEnv(env, 'TOKEN');
   const webhookSecret = requiredEnv(env, 'WEBHOOK_SECRET');
   const webAppUrl = requiredEnv(env, 'WEBAPP_URL');
-  const adminId = requiredEnv(env, 'ADMIN_ID');
 
   let parsedWebAppUrl;
   try {
@@ -26,14 +27,8 @@ function getBotConfig(env) {
   if (!/^[A-Za-z0-9_-]{1,256}$/.test(webhookSecret)) {
     throw new Error('WEBHOOK_SECRET must contain 1-256 letters, numbers, underscores, or hyphens');
   }
-  if (!/^\d+$/.test(adminId) || !Number.isSafeInteger(Number(adminId)) || Number(adminId) <= 0) {
-    throw new Error('ADMIN_ID must be a positive integer');
-  }
-  if (!env.PAID_USERS || typeof env.PAID_USERS.get !== 'function' || typeof env.PAID_USERS.put !== 'function') {
-    throw new Error('Missing PAID_USERS KV binding');
-  }
 
-  return { token, webhookSecret, webAppUrl, adminId };
+  return { token, webhookSecret, webAppUrl };
 }
 
 async function telegram(env, method, payload = {}) {
@@ -58,28 +53,99 @@ async function sendMessage(env, chatId, text, options = {}) {
   });
 }
 
-async function isPaid(env, id) {
-  const record = await env.PAID_USERS.get(`paid:${id}`, { type: 'json' });
-  return !!record?.paid;
+function isValidTelegramId(id) {
+  return Number.isSafeInteger(id) && id > 0;
 }
 
-async function savePaid(env, id) {
-  await env.PAID_USERS.put(`paid:${id}`, JSON.stringify({ paid: true, at: Date.now() }));
+function donationPayload(userId, amount) {
+  return `${DONATION_PAYLOAD_PREFIX}:${userId}:${amount}`;
+}
+
+function isValidDonationPayment(payment, userId) {
+  return isValidTelegramId(userId)
+    && DONATION_AMOUNTS.includes(payment?.total_amount)
+    && payment?.currency === 'XTR'
+    && payment.invoice_payload === donationPayload(userId, payment.total_amount);
+}
+
+async function sendDonationOptions(env, chatId) {
+  await sendMessage(env, chatId,
+`💛 Полная версия и все функции доступны бесплатно.
+
+Если хотите поддержать развитие проекта, выберите сумму в Telegram Stars. Пожертвование добровольное и не открывает дополнительных функций.`,
+  {
+    reply_markup: {
+      inline_keyboard: [
+        DONATION_AMOUNTS.map((amount) => ({
+          text: `⭐ ${amount} Stars`,
+          callback_data: `donate:${amount}`
+        }))
+      ]
+    }
+  });
+}
+
+async function sendDonationInvoice(env, chatId, userId, amount) {
+  if (!isValidTelegramId(userId) || !DONATION_AMOUNTS.includes(amount)) {
+    throw new Error('Invalid Telegram Stars donation request');
+  }
+
+  await telegram(env, 'sendInvoice', {
+    chat_id: chatId,
+    title: 'Поддержка проекта',
+    description: 'Добровольное пожертвование. Все функции доступны бесплатно.',
+    payload: donationPayload(userId, amount),
+    provider_token: '',
+    currency: 'XTR',
+    prices: [{ label: 'Пожертвование', amount }]
+  });
+}
+
+async function handlePreCheckoutQuery(update, env) {
+  const query = update.pre_checkout_query;
+  if (!query?.id) return;
+
+  const valid = isValidDonationPayment(query, query.from?.id);
+  await telegram(env, 'answerPreCheckoutQuery', {
+    pre_checkout_query_id: query.id,
+    ok: valid,
+    ...(!valid && {
+      error_message: 'Данные пожертвования не совпадают. Откройте /donate и попробуйте снова.'
+    })
+  });
+}
+
+async function handleSuccessfulPayment(message, env) {
+  const payment = message.successful_payment;
+  if (!isValidDonationPayment(payment, message.from?.id)) {
+    console.warn('Rejected invalid Telegram Stars donation receipt');
+    await sendMessage(env, message.chat.id,
+      'Платёж получен, но автоматическая проверка не прошла. Сохраните чек в Telegram и свяжитесь с владельцем бота.');
+    return;
+  }
+
+  await sendMessage(env, message.chat.id,
+    'Спасибо за поддержку проекта! 💛 Пожертвование добровольное, все функции доступны всем.');
 }
 
 async function handleMessage(update, env, config) {
   const message = update.message;
   if (!message) return;
 
-  console.log(new Date().toLocaleTimeString(), message.from?.id, message.text);
   const text = typeof message.text === 'string' ? message.text : '';
+  const command = text.trim().split(/\s+/, 1)[0].split('@', 1)[0].toLowerCase();
 
-  if (/\/start/.test(text)) {
+  if (message.successful_payment) {
+    await handleSuccessfulPayment(message, env);
+    return;
+  }
+
+  if (command === '/start') {
     const name = message.from?.first_name || 'друг';
     await sendMessage(env, message.chat.id,
 `🍽 *Привет, ${name}!*
 
-Это бот *ПП-Заготовки* — семейный планировщик меню.
+Это бот *ПП-Заготовки* — семейный планировщик меню. Все функции доступны бесплатно.
 
 *Что умею:*
 🍳 235 рецептов (ПП + кухни мира + «для души»)
@@ -94,96 +160,70 @@ async function handleMessage(update, env, config) {
       reply_markup: {
         inline_keyboard: [
           [{ text: '🍽 Открыть конструктор', web_app: { url: config.webAppUrl } }],
-          [{ text: '💎 Полная версия (семья)', callback_data: 'buy' }],
-          [{ text: 'ℹ️ Что даёт полная версия', callback_data: 'info' }]
+          [{ text: '💛 Поддержать проект', callback_data: 'donate' }]
         ]
       }
     });
   }
 
-  const match = text.match(/\/paid (\d+)/);
-  if (match && String(message.from?.id) === config.adminId) {
-    await savePaid(env, match[1]);
-    await sendMessage(env, match[1], '✅ Оплата подтверждена! Полная версия активирована.');
-    await sendMessage(env, message.chat.id, 'Активирован: ' + match[1]);
+  if (command === '/donate') {
+    await sendDonationOptions(env, message.chat.id);
+    return;
+  }
+
+  const webAppData = message.web_app_data?.data;
+  if (typeof webAppData === 'string') {
+    let payload;
+    try {
+      payload = JSON.parse(webAppData);
+    } catch {
+      // Ignore malformed Web App data.
+    }
+    if (payload && Object.keys(payload).length === 1 && payload.action === 'donate') {
+      await sendDonationOptions(env, message.chat.id);
+    }
   }
 }
 
-async function handleCallback(update, env, config) {
+async function handleCallback(update, env) {
   const query = update.callback_query;
   if (!query) return;
 
   const chatId = query.message?.chat?.id;
   if (chatId === undefined) return;
 
-  if (query.data === 'info') {
-    await sendMessage(env, chatId,
-`💎 *Полная версия включает:*
-👨‍👩‍👧 Семейный режим (мама+папа+дети, свои порции)
-🛒 Список покупок с ценами
-📋 Подробный план заготовок с граммовками
-🍰 18 «блюд для души» + лимит в меню
-🌙 План накануне + экспорт CSV
-
-Один раз *199 ₽* — доступ навсегда.`,
-    {
-      parse_mode: 'Markdown',
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: '💳 Оплатить 199 ₽', callback_data: 'pay' }],
-          [{ text: '◀ Назад', callback_data: 'back_start' }]
-        ]
-      }
-    });
+  if (query.data === 'donate') {
+    await telegram(env, 'answerCallbackQuery', { callback_query_id: query.id });
+    await sendDonationOptions(env, chatId);
+    return;
   }
 
-  if (query.data === 'back_start') {
-    await sendMessage(env, chatId, 'Главное меню:', {
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: '🍽 Открыть конструктор', web_app: { url: config.webAppUrl } }],
-          [{ text: '💎 Полная версия', callback_data: 'buy' }]
-        ]
-      }
-    });
-  }
-
-  if (query.data === 'buy') {
-    if (await isPaid(env, query.from.id)) {
+  const donationMatch = /^donate:(\d+)$/.exec(query.data || '');
+  if (donationMatch) {
+    const amount = Number(donationMatch[1]);
+    if (!DONATION_AMOUNTS.includes(amount) || !isValidTelegramId(query.from?.id)) {
       await telegram(env, 'answerCallbackQuery', {
         callback_query_id: query.id,
-        text: 'У вас уже полная версия ✓'
+        text: 'Не удалось проверить сумму пожертвования.'
       });
       return;
     }
-    await sendMessage(env, chatId,
-`💳 *Оплата полной версии — 199 ₽*
-
-Переведите на карту и нажмите «✓ Я оплатил» — активирую вручную в течение часа.
-
-*Карта (Беларусь):* \`0000 0000 0000 0000\`
-*Владелец:* ИВАН ИВАНОВ`,
-    {
-      parse_mode: 'Markdown',
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: '✓ Я оплатил', callback_data: 'paid_check' }]
-        ]
-      }
-    });
+    await telegram(env, 'answerCallbackQuery', { callback_query_id: query.id });
+    await sendDonationInvoice(env, chatId, query.from.id, amount);
+    return;
   }
 
-  if (query.data === 'paid_check') {
-    await sendMessage(env, chatId, '⏳ Заявка отправлена. Ожидайте подтверждения (до 1 часа).');
-    await sendMessage(env, config.adminId,
-      '💰 Запрос на оплату от ' + (query.from.username || query.from.first_name) + ' (ID: ' + query.from.id + ')');
-  }
+  await telegram(env, 'answerCallbackQuery', {
+    callback_query_id: query.id,
+    text: 'Все функции доступны бесплатно. Поддержать проект можно через /donate.'
+  });
 }
 
 export async function processUpdate(update, env) {
   const config = getBotConfig(env);
   await handleMessage(update, env, config);
-  await handleCallback(update, env, config);
+  await handleCallback(update, env);
+  await handlePreCheckoutQuery(update, env);
 }
 
 function jsonResponse(data, status = 200) {
@@ -218,7 +258,7 @@ async function handleWebhookAdmin(request, env) {
     const result = await telegram(env, 'setWebhook', {
       url: `${requestUrl.origin}${WEBHOOK_PATH}`,
       secret_token: config.webhookSecret,
-      allowed_updates: ['message', 'callback_query']
+      allowed_updates: ['message', 'callback_query', 'pre_checkout_query']
     });
     return jsonResponse(result);
   }
