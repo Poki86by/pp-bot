@@ -6,5 +6,12 @@
   "workers_dev": true,
   "vars": {
     "WEBAPP_URL": "https://REPLACE_WITH_WEB_APP_HOST/tg.html"
-  }
+  },
+  "d1_databases": [
+    {
+      "binding": "AUDIENCE_STATS",
+      "database_name": "pp-bot-audience-stats",
+      "database_id": "9fd25c09-f053-4fac-8a8b-e49913ee0ff9"
+    }
+  ]
 }

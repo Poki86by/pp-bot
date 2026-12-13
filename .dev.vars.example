@@ -1,3 +1,5 @@
 TOKEN=replace-with-test-bot-token
 WEBHOOK_SECRET=replace-with-random-hex-secret
 SETUP_SECRET=replace-with-another-random-hex-secret
+STATS_HASH_SECRET=replace-with-a-random-secret-for-user-hashing
+STATS_ADMIN_ID=replace-with-your-telegram-user-id

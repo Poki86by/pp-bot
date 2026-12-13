@@ -1,6 +1,6 @@
 # Развертывание в Cloudflare Workers
 
-Worker получает обновления Telegram через HTTPS webhook; polling и внешняя база данных не нужны. Все функции бота доступны бесплатно. Добровольные пожертвования принимаются через Telegram Stars и не меняют доступ пользователей.
+Worker получает обновления Telegram через HTTPS webhook; для основных функций polling и база данных не нужны. D1 подключается отдельно только для необязательной статистики аудитории. Все функции бота доступны бесплатно. Добровольные пожертвования принимаются через Telegram Stars и не меняют доступ пользователей.
 
 ## 1. Подготовьте Worker
 
@@ -18,11 +18,44 @@ npm install
 npx wrangler login
 ```
 
+Для этого Worker D1 уже создана; привязка `AUDIENCE_STATS` и database ID указаны в `wrangler.jsonc`. Если вы настраиваете отдельный Cloudflare-аккаунт, создайте собственную D1:
+
+```sh
+npx wrangler d1 create pp-bot-audience-stats
+```
+
+Для отдельного аккаунта замените `database_id` в существующей привязке на значение из вывода команды:
+
+```jsonc
+"d1_databases": [
+  {
+    "binding": "AUDIENCE_STATS",
+    "database_name": "pp-bot-audience-stats",
+    "database_id": "<database_id из вывода wrangler d1 create>"
+  }
+]
+```
+
+Примените схему:
+
+```sh
+npx wrangler d1 migrations apply pp-bot-audience-stats --remote
+```
+
+Задайте `STATS_ADMIN_ID` как Cloudflare secret (только числовой Telegram ID; не добавляйте его в `wrangler.jsonc` или репозиторий). Пока secret не задан, команда не отвечает. Добавьте отдельный случайный secret для HMAC-псевдонимов:
+
+```sh
+npx wrangler secret put STATS_ADMIN_ID
+npx wrangler secret put STATS_HASH_SECRET
+```
+
+Для локального запуска добавьте оба значения в `.dev.vars`. Бот сохраняет только HMAC-псевдонимы, дату первого `/start` и уникальную активность по дням — не тексты, имена или исходные Telegram ID. Активность старше 7 дней удаляется при чтении отчёта. `/stats` отвечает только этому ID, только в личном чате; отчёт показывает уникальные запуски и разбивку за последние 7 дней. Если заменить `STATS_HASH_SECRET`, существующие псевдонимы перестанут совпадать, и счётчики уникальных пользователей начнутся заново.
+
 Для первого реального deployment выполните `npm run deploy`. Wrangler покажет URL Worker вида `https://pp-zagotovki-bot.<ваш-subdomain>.workers.dev`; в этом проекте deployment не выполняется автоматически.
 
 ## 2. Задайте secrets и подключите webhook
 
-Создайте три случайных секрета и сохраните `SETUP_SECRET` локально в менеджере паролей. Введите значения интерактивно — Wrangler запросит их, не добавляйте секреты в команды или репозиторий:
+Создайте три основных секрета и сохраните `SETUP_SECRET` локально в менеджере паролей. Введите значения интерактивно — Wrangler запросит их, не добавляйте секреты в команды или репозиторий:
 
 ```sh
 npx wrangler secret put TOKEN
@@ -30,7 +63,7 @@ npx wrangler secret put WEBHOOK_SECRET
 npx wrangler secret put SETUP_SECRET
 ```
 
-`TOKEN` — токен BotFather, `WEBHOOK_SECRET` — отдельная случайная строка для проверки заголовка Telegram webhook, `SETUP_SECRET` — отдельная случайная строка для защищённого endpoint настройки. `.dev.vars.example` показывает имена локальных переменных; копия `.dev.vars` исключена из Git.
+`TOKEN` — токен BotFather, `WEBHOOK_SECRET` — отдельная случайная строка для проверки заголовка Telegram webhook, `SETUP_SECRET` — отдельная случайная строка для защищённого endpoint настройки. Секреты `STATS_ADMIN_ID` и `STATS_HASH_SECRET` описаны выше. `.dev.vars.example` показывает имена локальных переменных; копия `.dev.vars` исключена из Git.
 
 Установите webhook защищённым endpoint. Подставьте URL Worker; секрет вводится скрыто и не попадает в историю команд:
 
